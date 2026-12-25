@@ -36,4 +36,4 @@ portable = EXE(pyz, a.scripts, [], exclude_binaries=True,
 folder = COLLECT(portable, a.binaries, a.datas, strip=False, upx=False,
     upx_exclude=[], name='OST_Finder_Spider')
 standalone = EXE(pyz, a.scripts, a.binaries, a.datas, [],
-    name='OST_Finder_Spider_0.6.0_x64', **options)
+    name='OST_Finder_Spider_0.7.0_x64', **options)

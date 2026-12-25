@@ -1,3 +1,12 @@
+# OST Finder 0.7.0 Swarm
+
+- Black-and-white interface: results as cards with site, sources, excerpt and score; filter (Ctrl+F); context menu to open or copy a link.
+- New spider animation with readable status, plus small spiders that search different wordings in their own off-the-record windows (1-6, default 4).
+- The query is read as a person or a topic, with a manual switch; «кто такой» / «что такое» are understood. Person search uses name order, social sites and Latin spelling.
+- Better ranking: word forms, agreement between sources, de-duplication, at most three pages per site on top.
+- Blocked or off-topic sources are reported instead of looking like empty results. Optional SearXNG (OST_SEARXNG_URL).
+- Bot protection is never bypassed: a source that shows a challenge is skipped and named.
+
 # OST Finder 0.6.0 Search Quality + Updates
 
 - Query entities, exact-name search, optional context, Google/Yandex advanced-query shortcuts and namesake warnings.

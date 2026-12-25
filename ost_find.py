@@ -21,11 +21,11 @@ from urllib.parse import parse_qs, quote, quote_plus, unquote, urlencode, urlpar
 
 import requests
 from search_transport import SearchSession, with_deadline
-from search_quality import analyse, parse_query, markdown as quality_markdown
+from search_quality import analyse, parse_query, stems, markdown as quality_markdown
 
 
 APP_NAME = "OST_find"
-APP_VERSION = "0.6.0"
+APP_VERSION = "0.7.0"
 USER_AGENT = f"{APP_NAME}/{APP_VERSION} public-source research tool"
 DEFAULT_TIMEOUT = 12
 
@@ -59,6 +59,27 @@ class Finding:
     url: str
     summary: str = ""
     category: str = "web"
+
+
+class SourceBlocked(RuntimeError):
+    """The source answered with a bot check instead of results. We report it, never bypass it."""
+
+
+class SourceOffTopic(RuntimeError):
+    """The source returned pages that share no word with the query."""
+
+
+def require_results_page(response, marker: str) -> None:
+    if response.status_code == 202 or (marker not in response.text and re.search(r"captcha|challenge|anomaly", response.text, re.I)):
+        raise SourceBlocked("bot check")
+
+
+def require_on_topic(findings: list[Finding], query: str) -> list[Finding]:
+    wanted = stems(query.replace('"', " "))
+    on_topic = [f for f in findings if wanted & stems(f"{f.title} {f.summary} {unquote(f.url).replace('/', ' ')}")]
+    if findings and not on_topic:
+        raise SourceOffTopic("unrelated results")
+    return on_topic
 
 
 def detect_query_type(query: str) -> str:
@@ -128,6 +149,7 @@ def search_duckduckgo(query: str, limit: int) -> list[Finding]:
         timeout=DEFAULT_TIMEOUT,
     )
     response.raise_for_status()
+    require_results_page(response, "result__a")
     pattern = re.compile(
         r'<a[^>]+class="[^"]*result__a[^"]*"[^>]+href="([^"]+)"[^>]*>(.*?)</a>',
         re.IGNORECASE | re.DOTALL,
@@ -140,6 +162,9 @@ def search_duckduckgo(query: str, limit: int) -> list[Finding]:
             findings.append(Finding("DuckDuckGo", title, url, category="search"))
         if len(findings) >= limit:
             break
+    snippets = [_clean_text(text)[:400] for text in re.findall(r'class="result__snippet"[^>]*>(.*?)</a>', response.text, re.DOTALL)]
+    for finding, snippet in zip(findings, snippets):
+        finding.summary = snippet
     return findings
 
 
@@ -151,6 +176,7 @@ def search_bing(query: str, limit: int) -> list[Finding]:
         timeout=DEFAULT_TIMEOUT,
     )
     response.raise_for_status()
+    require_results_page(response, "b_algo")
     block_pattern = re.compile(r'<li[^>]+class="[^"]*b_algo[^"]*"[^>]*>(.*?)</li>', re.IGNORECASE | re.DOTALL)
     link_pattern = re.compile(r'<h2[^>]*>\s*<a[^>]+href="([^"]+)"[^>]*>(.*?)</a>', re.IGNORECASE | re.DOTALL)
     summary_pattern = re.compile(r'<p[^>]*>(.*?)</p>', re.IGNORECASE | re.DOTALL)
@@ -167,7 +193,18 @@ def search_bing(query: str, limit: int) -> list[Finding]:
             findings.append(Finding("Bing", title, url, summary, "search"))
         if len(findings) >= limit:
             break
-    return findings
+    return require_on_topic(findings, query)
+
+
+def search_searxng(query: str, limit: int) -> list[Finding]:
+    """Optional: a SearXNG instance the user runs or trusts, with the JSON format enabled."""
+    response = _session().get(os.environ["OST_SEARXNG_URL"].rstrip("/") + "/search",
+                              params={"q": query, "format": "json"}, timeout=DEFAULT_TIMEOUT)
+    response.raise_for_status()
+    findings = [Finding("SearXNG", _clean_text(str(r.get("title") or "")), normalize_result_url(str(r.get("url") or "")),
+                        _clean_text(str(r.get("content") or ""))[:800], "search")
+                for r in response.json().get("results", [])]
+    return [f for f in findings if f.title and f.url][:limit]
 
 
 def search_wikipedia(query: str, limit: int) -> list[Finding]:
@@ -219,7 +256,7 @@ def search_stackoverflow(query: str, limit: int) -> list[Finding]:
 def search_gitlab(query: str, limit: int) -> list[Finding]:
     response = _session().get(
         "https://gitlab.com/api/v4/projects",
-        params={"search": query.lstrip("@"), "simple": "true", "per_page": min(limit, 20), "order_by": "last_activity_at"},
+        params={"search": query.lstrip("@"), "simple": "true", "per_page": min(limit, 20), "order_by": "star_count"},
         timeout=DEFAULT_TIMEOUT,
     )
     response.raise_for_status()
@@ -262,7 +299,7 @@ def search_github(query: str, limit: int, include_users: bool = True) -> list[Fi
             )
     repo_response = session.get(
         "https://api.github.com/search/repositories",
-        params={"q": query, "per_page": min(limit, 10), "sort": "updated"},
+        params={"q": query, "per_page": min(limit, 10)},
         timeout=DEFAULT_TIMEOUT,
     )
     repo_response.raise_for_status()
@@ -504,7 +541,7 @@ def search_links(query: str, query_type: str) -> list[Finding]:
                 "Archive shortcut",
                 "Wayback Machine history",
                 f"https://web.archive.org/web/*/{quote(domain, safe='.')}",
-                category="archive",
+                category="shortcut",
             )
         )
     if query_type == "username":
@@ -554,17 +591,23 @@ def run_search(
     progress_callback: Callable[[str, int, int], None] | None = None,
     findings_callback: Callable[[list[Finding]], None] | None = None,
     time_budget: float = 20,
+    subject: str = '',
 ) -> tuple[str, list[Finding], list[str]]:
-    plan = parse_query(query)
+    plan = parse_query(query, subject)
     query = plan.target + (' ' + plan.context if plan.context else '')
-    web_query = plan.operators[0] if re.fullmatch(r'[A-ZА-ЯЁ][a-zа-яё]+(?:\s+[A-ZА-ЯЁ][a-zа-яё]+){1,2}', plan.target) else query
+    person = plan.subject == 'person'
+    web_query = plan.operators[0] if person else query
     deadline = time.monotonic() + time_budget
     query_type = detect_query_type(plan.target)
     jobs: dict[str, Callable[[], list[Finding]]] = {
         "DuckDuckGo": lambda: search_duckduckgo(web_query, limit),
         "Bing": lambda: search_bing(web_query, limit),
     }
-    if query_type == "text":
+    if query_type == "text" and person:
+        # A name is not a code topic: skip code and Q&A sites, look for profiles.
+        jobs["GitHub"] = lambda: search_github(plan.target, limit, include_users=True)
+        jobs["Wikipedia"] = lambda: search_wikipedia(plan.target, limit)
+    elif query_type == "text":
         jobs.update(
             {
                 "GitHub": lambda: search_github(query, limit, include_users=False),
@@ -591,6 +634,8 @@ def run_search(
         jobs["Public email profile"] = lambda: search_email_profile(plan.target, limit)
     if query_type == 'domain':
         jobs['Wayback Machine'] = lambda: search_wayback(plan.target, limit)
+    if os.environ.get('OST_SEARXNG_URL'):
+        jobs['SearXNG'] = lambda: search_searxng(web_query, limit)
     if os.environ.get('OST_BRAVE_KEY'):
         jobs['Brave API'] = lambda: search_brave(web_query, limit)
     for name, fetcher in EXTRA_SOURCES.items():

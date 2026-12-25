@@ -14,15 +14,44 @@ import os
 import re
 import socket
 import time
-from urllib.parse import quote_plus, urljoin, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote_plus, urlencode, urljoin, urlsplit, urlunsplit
 from urllib.robotparser import RobotFileParser
 
 import requests
+
+from subject import PERSON, THING, detect_subject, strip_question, transliterate
 
 
 def tokens(text):
     words = {word.lstrip('@').strip('.-') for word in re.findall(r"[\w@.-]+", text.casefold(), re.UNICODE)}
     return words - {'', 'the', 'and', 'or', 'и', 'в', 'на'}
+
+
+def stems(text, exact=False):
+    """Comparable word forms: cheap suffix trimming so that «настройка» matches «настройки».
+
+    Handles, domains and e-mails stay whole. ``exact`` is used for person names,
+    where «Иванов» and «Иванова» must not be treated as the same word.
+    """
+    def stem(word):
+        if exact or not word.isalpha():
+            return word
+        if word.isascii() and len(word) > 3 and word.endswith('s'):
+            word = word[:-1]
+        return word[:6]
+    return {stem(word) for word in tokens(text)}
+
+
+TRACKING = {'gclid', 'fbclid', 'yclid', 'ref_src', 'mc_cid', 'mc_eid'}
+BOT_CHECK = re.compile(r'just a moment|один момент|un momento|nur einen moment|un instant|attention required|are you a robot', re.I)
+
+
+def dedupe_key(url):
+    """One key for the same page reached with or without www, https or tracking tags."""
+    p = urlsplit(url)
+    query = urlencode([(k, v) for k, v in parse_qsl(p.query, keep_blank_values=True)
+                       if k.casefold() not in TRACKING and not k.casefold().startswith('utm_')])
+    return (p.netloc.removeprefix('www.'), p.path, query)
 
 
 @dataclass
@@ -33,17 +62,21 @@ class QueryPlan:
     entities: list[str]
     operators: list[str]
     warnings: list[str]
+    subject: str = THING
 
 
-def parse_query(query: str) -> QueryPlan:
+def parse_query(query: str, subject: str = '') -> QueryPlan:
+    """``subject`` forces «person» or «thing»; empty means decide from the words."""
     target, separator, context = query.strip().partition('|')
     target, context = target.strip(), context.strip()
     if not target:
         raise ValueError('Укажите объект поиска перед символом |')
+    target, asked = strip_question(target)
     entities = re.findall(r'"([^"]+)"|(@[\w.-]+|[\w.+-]+@[\w.-]+\.[a-zA-Z]{2,}|(?:[\w-]+\.)+[a-zA-Z]{2,})', target)
     found = [a or b for a, b in entities]
     plain = target.replace('"', '')
-    person = bool(re.fullmatch(r'[A-ZА-ЯЁ][a-zа-яё]+(?:\s+[A-ZА-ЯЁ][a-zа-яё]+){1,2}', plain))
+    subject = subject or asked or detect_subject(plain)
+    person = subject == PERSON
     if person:
         found.insert(0, plain)
     exact = '"' + plain + '"'
@@ -54,7 +87,7 @@ def parse_query(query: str) -> QueryPlan:
     if person and not context:
         warnings.append('Возможны тёзки: добавьте контекст через |, например ФИО | компания город профессия.')
     return QueryPlan(query, target, context, found or [target],
-                     [exact + suffix, exact + suffix + ' site:github.com', exact + suffix + ' filetype:pdf'], warnings)
+                     [exact + suffix, exact + suffix + ' site:github.com', exact + suffix + ' filetype:pdf'], warnings, subject)
 
 
 def canonical_url(url):
@@ -127,7 +160,7 @@ def fetch_article(url, deadline):
     """No cookies/auth, bounded responses, validate each redirect; respect robots.txt."""
     session = requests.Session()
     session.trust_env = False  # never send public-page requests through an implicit authenticated proxy
-    session.headers['User-Agent'] = 'OST_find/0.6 public-source research tool'
+    session.headers['User-Agent'] = 'OST_find/0.7 public-source research tool'
 
     def get(address, max_bytes):
         for _ in range(4):
@@ -176,9 +209,10 @@ def fetch_article(url, deadline):
         session.close()
 
 
-def analyse(query, findings, extract=False, budget=5):
-    plan = parse_query(query)
+def analyse(query, findings, extract=False, budget=5, subject=''):
+    plan = parse_query(query, subject)
     groups, shortcuts = {}, []
+    positions = Counter()
     for finding in findings:
         if finding.category == 'shortcut':
             shortcuts.append(asdict(finding))
@@ -186,19 +220,36 @@ def analyse(query, findings, extract=False, budget=5):
         url = canonical_url(finding.url)
         if not url:
             continue
-        if url not in groups:
-            groups[url] = {'title': finding.title, 'url': url, 'excerpt': finding.summary[:1600],
-                           'sources': [], 'metadata': {}, 'warnings': []}
-        row = groups[url]
+        key = dedupe_key(url)
+        if key not in groups:
+            groups[key] = {'title': finding.title, 'url': url, 'excerpt': finding.summary[:1600],
+                           'sources': [], 'metadata': {}, 'warnings': [], 'ranks': {}}
+        row = groups[key]
+        # Each source returns its best match first; remember where this page stood.
+        positions[finding.source] += 1
+        row['ranks'].setdefault(finding.source, positions[finding.source])
         row['sources'] = list(dict.fromkeys(row['sources'] + [finding.source]))
         if len(finding.summary) > len(row['excerpt']):
             row['excerpt'] = finding.summary[:1600]
     rows = list(groups.values())
-    target_tokens, context_tokens = tokens(plan.target), tokens(plan.context)
+    person = exact = plan.subject == PERSON
+    # A person written in Latin letters is the same person as in Cyrillic.
+    def words(text):
+        return stems(transliterate(text) if person else text, exact)
+    target_tokens, context_tokens = words(plan.target), stems(plan.context)
+    phrase = ' '.join(plan.target.replace('"', '').casefold().split())
+    def coverage(text):
+        return len(target_tokens & words(text)) / max(1, len(target_tokens))
     def relevance(row):
-        body = tokens(row['title'] + ' ' + row['excerpt'] + ' ' + row['url'])
-        return len(target_tokens & body) / max(1, len(target_tokens))
-    rows.sort(key=relevance, reverse=True)
+        return coverage(row['title'] + ' ' + row['excerpt'] + ' ' + row['url'])
+    def ordering(row):
+        """Query match first (title and exact phrase weigh more), then agreement of sources."""
+        agreement = sum(1 / (4 + position) for position in row['ranks'].values())
+        return (50 * relevance(row) + 20 * coverage(row['title']) + 15 * (phrase in row['title'].casefold())
+                + 60 * min(agreement, .6)
+                # For a person the full name beats any amount of agreement on half of it.
+                + 100 * (person and relevance(row) == 1))
+    rows.sort(key=ordering, reverse=True)
     if extract and rows:
         end = time.monotonic() + budget
         pool = ThreadPoolExecutor(max_workers=3)
@@ -220,7 +271,7 @@ def analyse(query, findings, extract=False, budget=5):
     sentences = {}
     for index, row in enumerate(rows, 1):
         row['id'] = f'S{index}'
-        body = tokens(row['title'] + ' ' + row['excerpt'] + ' ' + row['url'])
+        body = stems(row['title'] + ' ' + row['excerpt'] + ' ' + row['url'])
         match = relevance(row)
         context_match = len(context_tokens & body) / max(1, len(context_tokens)) if context_tokens else None
         row['relevance'] = round(100 * match)
@@ -230,6 +281,8 @@ def analyse(query, findings, extract=False, budget=5):
             row['warnings'].append('Контекст не подтверждён; возможен другой объект или тёзка')
         if match < .34:
             row['warnings'].append('Слабое совпадение с запросом')
+        elif person and match < 1:
+            row['warnings'].append('Найдена только часть имени: возможно, другой человек')
         if re.search(r'casino|viagra|купить базу|free money', row['title'] + ' ' + row['excerpt'], re.I):
             row['warnings'].append('Возможный спам')
         # Independent domains, not search engines returning the same URL.
@@ -238,7 +291,7 @@ def analyse(query, findings, extract=False, budget=5):
         seen = set()
         for sentence in re.split(r'(?<=[.!?])\s+|\n', row['excerpt']):
             key = re.sub(r'\W+', ' ', sentence.casefold()).strip()
-            if len(key) >= 45 and target_tokens & tokens(sentence) and key not in seen:
+            if len(key) >= 45 and target_tokens & words(sentence) and key not in seen:
                 sentences.setdefault(key, []).append((row['id'], domain, sentence[:500]))
                 seen.add(key)
     claims = []
@@ -250,7 +303,10 @@ def analyse(query, findings, extract=False, budget=5):
         supporting = [c for c in claims if row['id'] in c['citations'] and c['independent_domains'] > 1]
         row['evidence_score'] = max(0, min(85, round(row['relevance'] * .5) + (15 if row['metadata'] else 0) +
                                          (10 if supporting else 0) + (10 if row['context_match'] else 0) - 15 * len(row['warnings'])))
-        row['filtered'] = row['relevance'] == 0 or 'Возможный спам' in row['warnings']
+        bot_check = bool(BOT_CHECK.search(row['title']))
+        if bot_check:
+            row['warnings'].append('Это страница проверки на бота, а не содержимое')
+        row['filtered'] = bot_check or row['relevance'] == 0 or 'Возможный спам' in row['warnings']
         if row['filtered']:
             row['warnings'].append('Скрыто из основной выдачи; сохранено в сводке для проверки')
     for index, row in enumerate(rows):
@@ -273,7 +329,14 @@ def analyse(query, findings, extract=False, budget=5):
             a, b = re.findall(r'\b\d+(?:[.,]\d+)?\b', left['text']), re.findall(r'\b\d+(?:[.,]\d+)?\b', right['text'])
             if a and b and a != b and SequenceMatcher(None, re.sub(r'\d+', '#', left['text'].casefold()), re.sub(r'\d+', '#', right['text'].casefold())).ratio() > .82:
                 conflicts.append({'left': left, 'right': right, 'status': 'возможное расхождение чисел; сравните даты и контекст'})
-    rows.sort(key=lambda r: (r['evidence_score'], r['relevance']), reverse=True)
+    # Visible rows first; a site's fourth and later pages go below other sites.
+    rows.sort(key=lambda r: (not r['filtered'], ordering(r) + r['evidence_score'] / 5), reverse=True)
+    per_domain, leading, overflow = Counter(), [], []
+    for row in rows:
+        per_domain[row['domain']] += 1
+        (overflow if per_domain[row['domain']] > 3 and not row['filtered'] else leading).append(row)
+    hidden = [row for row in leading if row['filtered']]
+    rows = [row for row in leading if not row['filtered']] + overflow + hidden
     timeline = [{'date': r['metadata']['published'], 'citation': r['id'], 'title': r['title']} for r in rows if r['metadata'].get('published')]
     return {'plan': asdict(plan), 'method': 'Локальная эвристика; балл силы свидетельств, не вероятность истинности. Личность не устанавливается автоматически.',
             'results': rows, 'claims': claims[:40], 'possible_conflicts': conflicts[:10],

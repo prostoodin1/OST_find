@@ -9,55 +9,65 @@ from pathlib import Path
 from urllib.parse import quote_plus, urlparse
 
 from PySide6.QtCore import Qt, QThread, QTimer, QUrl, Signal
-from PySide6.QtGui import QColor, QDesktopServices, QFont
+from PySide6.QtGui import QDesktopServices, QFont, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QDockWidget, QFileDialog, QFrame, QHBoxLayout, QHeaderView,
-    QLabel, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar,
-    QPushButton, QSpinBox, QStackedLayout, QTabWidget, QTextBrowser, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
+    QApplication, QCheckBox, QComboBox, QDockWidget, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QHeaderView,
+    QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QProgressBar,
+    QPushButton, QSpinBox, QStackedLayout, QTabWidget, QTextBrowser, QToolButton, QVBoxLayout, QWidget,
 )
 from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile, QWebEngineSettings
 from PySide6.QtWebEngineWidgets import QWebEngineView
 
-from ost_find import APP_VERSION, Finding, default_output_dir, normalize_result_url, run_search, save_reports
+from ost_find import APP_VERSION, Finding, default_output_dir, detect_query_type, normalize_result_url, run_search, save_reports
 from spider_overlay import SpiderOverlay as WireframeSpider
+from results_view import TITLE, URL_ROLE, ResultsList, make_item
 from search_quality import analyse, llm_review, html_report, parse_query
+from subject import search_variants
 from updater import auto_updates_enabled, set_auto_updates, check_release, stage_update, schedule_install
 
 
 STYLE = """
-QWidget { background:#0b111b; color:#d6e2f1; font-family:'Segoe UI'; font-size:13px; }
-QMainWindow { background:#0b111b; }
-QFrame#header { border-bottom:1px solid #263547; background:#101a28; }
-QLabel#brand { font-family:'Consolas'; font-size:25px; font-weight:700; letter-spacing:2px; color:#e5f4ff; }
-QLabel#eyebrow { color:#54d2ee; font-family:'Consolas'; font-size:11px; letter-spacing:2px; }
-QLabel#muted { color:#8b9cb4; }
-QLabel#badge { color:#7ee7bf; background:#14332f; border:1px solid #255246; border-radius:10px; padding:6px 12px; }
-QLabel#title { font-size:21px; font-weight:600; }
-QLabel#metric { font-family:'Consolas'; font-size:26px; color:#65dbef; }
-QFrame#card { background:#101b2a; border:1px solid #243448; border-radius:9px; }
-QFrame#card QLabel { background:transparent; }
-QLineEdit, QSpinBox { background:#121f30; border:1px solid #314960; border-radius:6px; padding:10px; color:#e1f4ff; }
-QLineEdit:focus { border:1px solid #55d2eb; }
-QPushButton { background:#19283a; border:1px solid #31445a; border-radius:6px; padding:9px 13px; }
-QPushButton:hover { background:#243d54; border-color:#56bacf; }
-QPushButton:disabled { color:#668099; background:#152130; }
-QPushButton#primary { background:#47c9e3; color:#07131d; font-weight:700; border:none; padding:12px 22px; }
-QPushButton#primary:hover { background:#77e1f3; }
-QPushButton#primary:disabled { background:#24576b; color:#93b4c1; }
-QTabWidget::pane { border:1px solid #26384d; border-radius:6px; }
-QTabBar::tab { background:#132133; padding:10px 18px; color:#8dabc0; }
-QTabBar::tab:selected { color:#79dff3; border-bottom:2px solid #54d1e7; }
-QTreeWidget { background:#0d1724; border:none; alternate-background-color:#111e2e; }
-QTreeWidget::item { padding:9px 4px; border-bottom:1px solid #192b3c; }
-QTreeWidget::item:selected { background:#1c4456; }
-QHeaderView::section { background:#152538; padding:10px; color:#91b4cc; border:none; }
-QPlainTextEdit { background:#0a121d; color:#92d4c1; font-family:'Consolas'; border:none; padding:8px; }
-QTextBrowser { background:#0d1724; color:#c7d9e8; border:none; padding:12px; font-size:14px; }
-QProgressBar { background:#1a293a; border:none; border-radius:3px; max-height:6px; }
-QProgressBar::chunk { background:#52d5c9; border-radius:3px; }
-QDockWidget { color:#8ecfe0; font-family:'Consolas'; }
-QDockWidget::title { background:#152538; padding:9px; }
-QToolTip { background:#192b3f; color:#d6e8f4; border:1px solid #41677b; }
+QWidget { background:#000000; color:#e6e6e6; font-family:'Cascadia Mono','Consolas'; font-size:13px; }
+QFrame#header { border-bottom:1px solid #2a2a2a; }
+QLabel#brand { font-size:22px; font-weight:700; letter-spacing:4px; color:#ffffff; }
+QLabel#eyebrow { color:#8a8a8a; font-size:11px; letter-spacing:2px; }
+QLabel#muted { color:#8a8a8a; }
+QLabel#badge { color:#ffffff; border:1px solid #5a5a5a; padding:6px 12px; }
+QLabel#metric { font-size:14px; color:#ffffff; }
+QLabel#warning { color:#e6e6e6; border:1px dashed #8a8a8a; padding:8px 10px; }
+QFrame#options { border:1px solid #2a2a2a; }
+QFrame#options QLabel, QFrame#options QCheckBox { background:transparent; }
+QLineEdit, QSpinBox, QComboBox { background:#0a0a0a; border:1px solid #333333; padding:9px 10px; color:#ffffff;
+    selection-background-color:#ffffff; selection-color:#000000; }
+QLineEdit:focus, QSpinBox:focus, QComboBox:focus { border:1px solid #ffffff; }
+QLineEdit:disabled, QComboBox:disabled { color:#666666; border-color:#222222; }
+QComboBox QAbstractItemView { background:#0a0a0a; border:1px solid #555555; selection-background-color:#ffffff; selection-color:#000000; }
+QPushButton, QToolButton { background:#000000; border:1px solid #3d3d3d; padding:8px 13px; }
+QPushButton:hover, QToolButton:hover { border-color:#ffffff; }
+QPushButton:disabled { color:#555555; border-color:#222222; }
+QToolButton:checked { background:#ffffff; color:#000000; }
+QToolButton::menu-indicator { image:none; }
+QPushButton#primary { background:#ffffff; color:#000000; font-weight:700; border:1px solid #ffffff; padding:9px 24px; }
+QPushButton#primary:hover { background:#cfcfcf; }
+QPushButton#primary:disabled { background:#333333; border-color:#333333; color:#888888; }
+QMenu { background:#0a0a0a; border:1px solid #555555; padding:4px; }
+QMenu::item { padding:7px 22px; }
+QMenu::item:selected { background:#ffffff; color:#000000; }
+QTabWidget::pane { border:none; border-top:1px solid #2a2a2a; }
+QTabBar::tab { background:#000000; padding:9px 16px; color:#8a8a8a; border-bottom:2px solid transparent; }
+QTabBar::tab:selected { color:#ffffff; border-bottom:2px solid #ffffff; }
+QTreeWidget { background:#000000; border:none; outline:0; }
+QPlainTextEdit { background:#000000; color:#bdbdbd; border:none; padding:8px; }
+QTextBrowser { background:#000000; color:#d0d0d0; border:none; padding:12px; font-size:14px; }
+QProgressBar { background:#1c1c1c; border:none; max-height:3px; }
+QProgressBar::chunk { background:#ffffff; }
+QScrollBar:vertical { background:transparent; width:8px; margin:0; }
+QScrollBar::handle:vertical { background:#444444; min-height:32px; }
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height:0; }
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background:none; }
+QDockWidget { color:#ffffff; }
+QDockWidget::title { background:#0f0f0f; border-bottom:1px solid #2a2a2a; padding:9px; }
+QToolTip { background:#000000; color:#ffffff; border:1px solid #777777; }
 """
 
 
@@ -164,11 +174,11 @@ class PrivateBrowser(QWidget):
         self.note.setObjectName('muted')
         self.note.setWordWrap(True)
         layout.addWidget(self.note)
-        self.view.setHtml("""<html><body style='background:#0d1929;color:#8fb5cd;font:15px Segoe UI;padding:30px'>
-            <p style='color:#5bd4e7;letter-spacing:4px'>PRIVATE WEB / SPIDER</p>
-            <h2 style='color:#d8ecf8'>Окно наблюдения</h2>
-            <p>Начните поиск — здесь откроется браузер.<br>Паук пройдёт по найденным страницам и соберёт ссылки.</p>
-            <p style='font-size:12px;color:#69879e'>Публичные страницы · временная сессия · живой поиск</p>
+        self.view.setHtml("""<html><body style='background:#000;color:#9a9a9a;font:14px Consolas,monospace;padding:30px'>
+            <p style='color:#fff;letter-spacing:4px'>&gt; SPIDER_</p>
+            <h2 style='color:#fff;font-weight:400'>Окно наблюдения</h2>
+            <p>Начните поиск: здесь откроется браузер.<br>Паук пройдёт по страницам и соберёт ссылки.</p>
+            <p style='font-size:12px;color:#666'>публичные страницы / временная сессия</p>
             </body></html>""")
 
     def navigate(self, url, stage):
@@ -181,8 +191,9 @@ class PrivateBrowser(QWidget):
         self.view.load(QUrl(url))
         QTimer.singleShot(18000, lambda: self.expired(generation))
 
-    def start(self, query, limit):
-        self.search_deadline.start(20000)
+    def start(self, query, limit, budget=20000):
+        self.budget = budget
+        self.search_deadline.start(budget)
         self.busy = True
         self.errors = []
         self.urls = []
@@ -195,7 +206,7 @@ class PrivateBrowser(QWidget):
 
     def end_budget(self):
         if self.busy:
-            self.errors.append('Browser: time budget exceeded (20s), partial results retained')
+            self.errors.append(f'Browser: time budget exceeded ({self.budget // 1000}s), partial results retained')
             self.urls.clear()
             self.waiting_load = False
             self.view.stop()
@@ -246,12 +257,13 @@ class PrivateBrowser(QWidget):
             if url and title and url not in seen and not is_search_navigation:
                 valid.append(Finding('Browser / DuckDuckGo', title, url, category='browser'))
                 seen.add(url)
-            if len(valid) >= self.limit:
+            if len(valid) >= max(self.limit, 15):
                 break
         if not valid and attempt < 4:
             QTimer.singleShot(1000, lambda: self.extract_search(generation, attempt + 1))
             return
         if valid:
+            self.findings.emit(valid)  # everything listed, not only what the spider touches
             self.urls = [finding.url for finding in valid[:2]]
             self.status.emit(f'Браузер: вижу {len(valid)} ссылок, паук собирает элементы')
             self.start_tour('search', self.next_page)
@@ -369,19 +381,120 @@ class PrivateBrowser(QWidget):
             self.view.load(QUrl(url))
 
 
+class Swarm(QWidget):
+    """One big spider and several small ones, each in its own off-the-record window."""
+    findings = Signal(list)
+    completed = Signal(list)
+    status = Signal(str)
+
+    BUDGET = 40000
+    STAGGER = 1500  # ms between starts, so the search engine is not hit all at once
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.busy = False
+        self.run_id = 0
+        self.errors = []
+        self.pending = 0
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        self.leader = PrivateBrowser()
+        layout.addWidget(self.leader, 3)
+        self.minis_row = QGridLayout()
+        self.minis_row.setContentsMargins(8, 0, 8, 6)
+        layout.addLayout(self.minis_row, 2)
+        self.minis = []
+        self.titles = []
+        self.view, self.profile = self.leader.view, self.leader.profile
+        self.connect_browser(self.leader)
+
+    def connect_browser(self, browser):
+        browser.findings.connect(self.findings.emit)
+        browser.status.connect(self.status.emit)
+        browser.completed.connect(self.browser_completed)
+
+    def ensure(self, count):
+        while len(self.minis) < count:
+            index = len(self.minis)
+            box = QWidget()
+            inner = QVBoxLayout(box)
+            inner.setContentsMargins(0, 0, 0, 0)
+            inner.setSpacing(2)
+            title = QLabel()
+            title.setObjectName('eyebrow')
+            browser = PrivateBrowser()
+            browser.layout().setContentsMargins(0, 0, 0, 0)
+            browser.address.hide()
+            browser.note.hide()
+            browser.view.setMinimumSize(150, 150)
+            browser.view.setZoomFactor(.45)
+            browser.view.spider.size_factor = .5
+            inner.addWidget(title)
+            inner.addWidget(browser, 1)
+            self.connect_browser(browser)
+            self.minis_row.addWidget(box, index // 3, index % 3)
+            self.minis.append(browser)
+            self.titles.append(title)
+
+    def start(self, variants, limit):
+        """``variants`` is a list of (label, search text); the first one goes to the big spider."""
+        self.run_id += 1
+        self.busy = True
+        self.errors = []
+        self.pending = len(variants)
+        self.ensure(len(variants) - 1)
+        for index, browser in enumerate(self.minis):
+            used = index < len(variants) - 1
+            browser.parentWidget().setVisible(used)
+            if used:
+                self.titles[index].setText(f'> {index + 2} / {variants[index + 1][0]}')
+        browsers = [self.leader, *self.minis]
+        for index, (browser, (_, text)) in enumerate(zip(browsers, variants)):
+            if index == 0:
+                browser.start(text, limit, self.BUDGET)
+            else:
+                run = self.run_id
+                QTimer.singleShot(self.STAGGER * index, lambda b=browser, t=text, r=run: self.launch(b, t, limit, r))
+
+    def launch(self, browser, text, limit, run):
+        if self.busy and run == self.run_id:
+            browser.start(text, limit, self.BUDGET)
+
+    def browser_completed(self, errors):
+        self.errors.extend(error for error in errors if error not in self.errors)
+        self.pending -= 1
+        if self.busy and self.pending <= 0:
+            self.busy = False
+            self.completed.emit(self.errors)
+
+    def set_spiders_active(self, active):
+        for browser in [self.leader, *self.minis]:
+            if not active or browser.isVisibleTo(self):
+                browser.view.spider.set_active(active)
+
+    def preview(self, url):
+        if not self.busy:
+            self.leader.preview(url)
+
+    def stop(self):
+        for browser in [self.leader, *self.minis]:
+            browser.view.stop()
+
+
 class SearchThread(QThread):
     progress = Signal(str, int, int)
     findings = Signal(list)
     result = Signal(str, list, list)
     failed = Signal(str)
 
-    def __init__(self, query, limit, parent=None):
+    def __init__(self, query, limit, subject='', parent=None):
         super().__init__(parent)
-        self.query, self.limit = query, limit
+        self.query, self.limit, self.subject = query, limit, subject
 
     def run(self):
         try:
-            kind, findings, errors = run_search(self.query, self.limit,
+            kind, findings, errors = run_search(self.query, self.limit, subject=self.subject,
                 progress_callback=self.progress.emit, findings_callback=self.findings.emit)
             self.result.emit(kind, findings, errors)
         except Exception as error:
@@ -391,20 +504,21 @@ class SearchThread(QThread):
 class QualityThread(QThread):
     result = Signal(dict)
 
-    def __init__(self, query, findings, provider='', model='', parent=None):
+    def __init__(self, query, findings, provider='', model='', parent=None, subject=''):
         super().__init__(parent)
         self.query, self.findings, self.provider, self.model = query, findings, provider, model
+        self.subject = subject
 
     def run(self):
         try:
-            quality = analyse(self.query, self.findings, extract=True)
+            quality = analyse(self.query, self.findings, extract=True, subject=self.subject)
             if self.provider:
                 try:
                     quality['llm'] = llm_review(quality, self.provider, self.model)
                 except Exception as error:
                     quality['llm_error'] = type(error).__name__
         except Exception as error:
-            quality = analyse(self.query, self.findings)
+            quality = analyse(self.query, self.findings, subject=self.subject)
             quality['analysis_error'] = type(error).__name__
         self.result.emit(quality)
 
@@ -449,76 +563,134 @@ class SpiderWindow(QMainWindow):
         root = QWidget()
         self.setCentralWidget(root)
         layout = QVBoxLayout(root)
-        layout.setContentsMargins(24, 20, 24, 20)
-        layout.setSpacing(18)
+        layout.setContentsMargins(20, 14, 20, 12)
+        layout.setSpacing(10)
+
         header = QHBoxLayout()
         brand = QLabel('OST FINDER')
         brand.setObjectName('brand')
         header.addWidget(brand)
-        tag = QLabel('WIREFRAME / ' + APP_VERSION)
+        tag = QLabel(APP_VERSION)
         tag.setObjectName('eyebrow')
         header.addWidget(tag)
         header.addStretch()
         self.badge = QLabel('●  ГОТОВ К ПОИСКУ')
         self.badge.setObjectName('badge')
         header.addWidget(self.badge)
+        for text, callback in [('Отчёты', self.open_reports), ('Браузер', self.toggle_browser)]:
+            button = QPushButton(text)
+            button.setAutoDefault(False)
+            button.clicked.connect(callback)
+            header.addWidget(button)
+        more = QToolButton()
+        more.setText('Ещё ▾')
+        more.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        menu = QMenu(more)
+        menu.addAction('Куда сохранять…', self.select_output)
+        menu.addAction('Как искать', self.show_help)
+        menu.addAction('Проверить обновления', self.check_updates)
+        more.setMenu(menu)
+        header.addWidget(more)
         layout.addLayout(header)
-        title = QLabel('Разведка открытых источников')
-        title.setObjectName('title')
-        layout.addWidget(title)
-        description = QLabel('Один запрос. Публичные источники, живые страницы и собранные ссылки.')
-        description.setObjectName('muted')
-        layout.addWidget(description)
+
         search = QHBoxLayout()
         self.query = QLineEdit()
         self.query.setPlaceholderText('@username, example.com, email, IP или тема поиска…')
         self.query.setAccessibleName('Поисковый запрос')
+        self.query.setClearButtonEnabled(True)
         self.query.returnPressed.connect(self.start_search)
         search.addWidget(self.query, 1)
+        self.subject = QComboBox()
+        self.subject.addItems(['Авто', 'Человек', 'Тема'])
+        self.subject.setMinimumWidth(170)
+        self.subject.setAccessibleName('Что ищем')
+        self.subject.setToolTip('Что ищем. «Авто» определяет по словам запроса; можно выбрать вручную.')
+        self.query.textChanged.connect(self.show_guess)
+        search.addWidget(self.subject)
+        self.options_button = QToolButton()
+        self.options_button.setText('Параметры')
+        self.options_button.setCheckable(True)
+        search.addWidget(self.options_button)
+        self.search_button = QPushButton('Найти')
+        self.search_button.setObjectName('primary')
+        self.search_button.clicked.connect(self.start_search)
+        search.addWidget(self.search_button)
+        layout.addLayout(search)
+
+        self.options_panel = QFrame()
+        self.options_panel.setObjectName('options')
+        panel = QVBoxLayout(self.options_panel)
+        panel.setContentsMargins(12, 12, 12, 12)
+        self.context = QLineEdit()
+        self.context.setPlaceholderText('Контекст для отсечения тёзок: компания, город, профессия (необязательно)')
+        self.context.returnPressed.connect(self.start_search)
+        panel.addWidget(self.context)
+        options = QHBoxLayout()
         self.limit = QSpinBox()
         self.limit.setRange(1, 25)
         self.limit.setValue(limit)
         self.limit.setPrefix('Лимит: ')
         self.limit.setToolTip('Максимальное число результатов на источник')
-        search.addWidget(self.limit)
-        self.search_button = QPushButton('Начать поиск  →')
-        self.search_button.setObjectName('primary')
-        self.search_button.clicked.connect(self.start_search)
-        search.addWidget(self.search_button)
-        layout.addLayout(search)
-        self.context = QLineEdit()
-        self.context.setPlaceholderText('Контекст для отсечения тёзок: компания, город, профессия (необязательно)')
-        layout.addWidget(self.context)
-        options = QHBoxLayout()
-        self.save_enabled = QCheckBox('Сохранять отчёты на этом компьютере')
-        self.save_enabled.setChecked(True)
-        self.save_enabled.setToolTip('Снимите флажок, чтобы запрос и результаты оставались только в памяти приложения.')
-        options.addWidget(self.save_enabled)
+        options.addWidget(self.limit)
+        self.spiders = QSpinBox()
+        self.spiders.setRange(1, 6)
+        self.spiders.setValue(4)
+        self.spiders.setPrefix('Пауки: ')
+        self.spiders.setToolTip('Сколько анонимных окон ищут одновременно: один большой паук и маленькие')
+        options.addWidget(self.spiders)
         self.llm_provider = QComboBox()
         self.llm_provider.addItems(['Без LLM · 0 запросов', 'Ollama · локально', 'OpenRouter · отправка выдержек'])
         options.addWidget(self.llm_provider)
         self.llm_model = QLineEdit()
         self.llm_model.setPlaceholderText('Модель для LLM (1 запрос на поиск)')
-        options.addWidget(self.llm_model)
-        layout.addLayout(options)
-        metrics = QHBoxLayout()
-        self.found_label = self.metric(metrics, 'СОБРАНО ССЫЛОК', '00')
-        self.sources_label = self.metric(metrics, 'ИСТОЧНИКОВ ПРОВЕРЕНО', '0 / 0')
-        self.time_label = self.metric(metrics, 'ВРЕМЯ ПОИСКА', '00:00')
-        layout.addLayout(metrics)
+        self.llm_model.setEnabled(False)
+        self.llm_provider.currentIndexChanged.connect(lambda index: self.llm_model.setEnabled(index > 0))
+        options.addWidget(self.llm_model, 1)
+        panel.addLayout(options)
+        self.save_enabled = QCheckBox('Сохранять отчёты на этом компьютере')
+        self.save_enabled.setChecked(True)
+        self.save_enabled.setToolTip('Снимите флажок, чтобы запрос и результаты оставались только в памяти приложения.')
+        panel.addWidget(self.save_enabled)
+        self.auto_update = QCheckBox('Обновлять приложение автоматически (перезапуск после поиска)')
+        self.auto_update.setChecked(auto_updates_enabled())
+        self.auto_update.toggled.connect(self.change_auto_updates)
+        panel.addWidget(self.auto_update)
+        self.options_panel.hide()
+        self.options_button.toggled.connect(self.options_panel.setVisible)
+        layout.addWidget(self.options_panel)
+
+        stats = QHBoxLayout()
+        stats.setSpacing(6)
+        self.found_label = self.metric(stats, 'ССЫЛОК', '00')
+        self.sources_label = self.metric(stats, 'ИСТОЧНИКОВ', '0 / 0')
+        self.time_label = self.metric(stats, 'ВРЕМЯ', '00:00')
+        stats.addStretch()
+        self.filter = QLineEdit()
+        self.filter.setPlaceholderText('Фильтр по найденному (Ctrl+F)')
+        self.filter.setAccessibleName('Фильтр результатов')
+        self.filter.setClearButtonEnabled(True)
+        self.filter.setFixedWidth(280)
+        self.filter.textChanged.connect(self.apply_filter)
+        stats.addWidget(self.filter)
+        layout.addLayout(stats)
+
+        self.warning = QLabel()
+        self.warning.setObjectName('warning')
+        self.warning.setWordWrap(True)
+        self.warning.hide()
+        layout.addWidget(self.warning)
         self.progress = QProgressBar()
         self.progress.setTextVisible(False)
         self.progress.setValue(0)
+        self.progress.hide()
         layout.addWidget(self.progress)
+
         self.tabs = QTabWidget()
-        self.tree = QTreeWidget()
-        self.tree.setHeaderLabels(['Источник', 'Название / найденный след', 'Ссылка'])
-        self.tree.setRootIsDecorated(False)
-        self.tree.setAlternatingRowColors(True)
-        self.tree.setColumnWidth(0, 150)
-        self.tree.setColumnWidth(1, 290)
-        self.tree.header().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
-        self.tree.itemDoubleClicked.connect(self.preview_item)
+        self.tree = ResultsList()
+        self.tree.empty_text = 'Введите запрос и нажмите Enter.\nПравая кнопка по результату — открыть или скопировать ссылку.'
+        self.tree.itemActivated.connect(self.preview_item)
+        self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.tree.customContextMenuRequested.connect(self.result_menu)
         self.tabs.addTab(self.tree, 'Результаты · 0')
         self.log = QPlainTextEdit()
         self.log.setReadOnly(True)
@@ -527,34 +699,28 @@ class SpiderWindow(QMainWindow):
         self.quality_view = QTextBrowser()
         self.quality_view.setReadOnly(True)
         self.quality_view.setOpenLinks(False)
-        self.quality_view.anchorClicked.connect(lambda url: self.browser.preview(url.toString()) if not self.busy else None)
+        self.quality_view.anchorClicked.connect(lambda url: self.open_preview(url.toString()))
         self.tabs.addTab(self.quality_view, 'Качество и сводка')
         layout.addWidget(self.tabs, 1)
-        self.status = QLabel('Введите запрос. Двойной щелчок по результату откроет его в приватном браузере.')
+
+        self.status = QLabel('Двойной щелчок по результату откроет его в приватном браузере.')
         self.status.setObjectName('muted')
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
-        actions = QHBoxLayout()
-        for text, callback in [('Отчёты', self.open_reports), ('Куда сохранять…', self.select_output), ('Мини-браузер', self.toggle_browser), ('Как искать', self.show_help), ('Обновить', self.check_updates)]:
-            button = QPushButton(text)
-            button.clicked.connect(callback)
-            actions.addWidget(button)
-        actions.addStretch()
-        hint = QLabel('JSON + MD  /  PRIVATE BROWSER')
-        hint.setObjectName('eyebrow')
-        actions.addWidget(hint)
-        layout.addLayout(actions)
-        self.auto_update = QCheckBox('Автоматически проверять, устанавливать обновления и перезапускать приложение после поиска')
-        self.auto_update.setChecked(auto_updates_enabled())
-        self.auto_update.toggled.connect(self.change_auto_updates)
-        layout.addWidget(self.auto_update)
-        self.browser = PrivateBrowser()
+
+        QShortcut(QKeySequence('Ctrl+L'), self, self.focus_query)
+        QShortcut(QKeySequence('Ctrl+F'), self, self.filter.setFocus)
+        copy = QShortcut(QKeySequence(QKeySequence.StandardKey.Copy), self.tree, self.copy_link)
+        copy.setContext(Qt.ShortcutContext.WidgetShortcut)
+        self.browser = Swarm()
         self.dock = QDockWidget('ПРИВАТНЫЙ БРАУЗЕР  /  SPIDER', self)
         self.dock.setObjectName('privateBrowserDock')
         self.dock.setFeatures(QDockWidget.DockWidgetFeature.DockWidgetFloatable | QDockWidget.DockWidgetFeature.DockWidgetMovable)
         self.dock.setWidget(self.browser)
         self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.dock)
         self.resizeDocks([self.dock], [465], Qt.Orientation.Horizontal)
+        self.dock.hide()
+        self.query.setFocus()
         self.browser.findings.connect(self.add_findings)
         self.browser.status.connect(self.browser_status)
         self.browser.completed.connect(self.browser_done)
@@ -593,18 +759,79 @@ class SpiderWindow(QMainWindow):
 
     @staticmethod
     def metric(layout, caption, value):
-        card = QFrame()
-        card.setObjectName('card')
-        box = QVBoxLayout(card)
-        box.setContentsMargins(14, 12, 14, 12)
         label = QLabel(caption)
         label.setObjectName('eyebrow')
-        box.addWidget(label)
+        layout.addWidget(label)
         metric = QLabel(value)
         metric.setObjectName('metric')
-        box.addWidget(metric)
-        layout.addWidget(card, 1)
+        layout.addWidget(metric)
+        layout.addSpacing(14)
         return metric
+
+    def chosen_subject(self):
+        return ['', 'person', 'thing'][self.subject.currentIndex()]
+
+    def show_guess(self, text):
+        """Say what «Авто» makes of the query while it is being typed."""
+        label = 'Авто'
+        if text.strip():
+            try:
+                plan = parse_query(text.strip())
+            except ValueError:
+                plan = None
+            if plan:
+                kind = detect_query_type(plan.target)
+                names = {'email': 'почта', 'domain': 'домен', 'ip': 'IP-адрес', 'username': 'ник'}
+                label += ' → ' + names.get(kind, 'человек' if plan.subject == 'person' else 'тема')
+        self.subject.setItemText(0, label)
+
+    def focus_query(self):
+        self.query.setFocus()
+        self.query.selectAll()
+
+    def apply_filter(self, text=None):
+        total = self.tree.topLevelItemCount()
+        shown = self.tree.apply_filter(self.filter.text())
+        self.tabs.setTabText(0, f'Результаты · {shown} из {total}' if shown != total else f'Результаты · {total}')
+
+    def result_menu(self, position):
+        item = self.tree.itemAt(position)
+        if not item:
+            return
+        self.tree.setCurrentItem(item)
+        url = item.data(0, URL_ROLE)
+        menu = QMenu(self)
+        preview = menu.addAction('Открыть в приватном браузере', lambda: self.open_preview(url))
+        preview.setEnabled(not self.busy)
+        menu.addAction('Открыть в обычном браузере', lambda: self.open_external(url))
+        menu.addAction('Копировать ссылку\tCtrl+C', self.copy_link)
+        menu.exec(self.tree.viewport().mapToGlobal(position))
+
+    def copy_link(self):
+        item = self.tree.currentItem()
+        if item:
+            QApplication.clipboard().setText(item.data(0, URL_ROLE))
+            self.status.setText('Ссылка скопирована.')
+
+    def open_external(self, url):
+        if url := safe_web_url(url):
+            QDesktopServices.openUrl(QUrl(url))
+
+    def open_preview(self, url):
+        if not self.busy and safe_web_url(url):
+            self.dock.show()
+            self.browser.preview(url)
+
+    def show_source_warnings(self):
+        reasons = {'SourceBlocked': 'проверка на бота', 'SourceOffTopic': 'ответ не по теме',
+                   'time budget exceeded (40s), partial results retained': 'не все пауки уложились в 40 секунд, часть результатов сохранена'}
+        parts = []
+        for error in self.errors:
+            source, _, reason = error.partition(': ')
+            source = {'Browser': 'Браузер', 'DuckDuckGo': 'DuckDuckGo (прямой запрос)'}.get(source, source)
+            parts.append(f'{source} — {reasons.get(reason, reason or "недоступен")}')
+        self.warning.setText('Не все источники ответили: ' + '; '.join(dict.fromkeys(parts)))
+        self.warning.setVisible(bool(parts))
 
     def log_line(self, value):
         self.log.appendPlainText(time.strftime('%H:%M:%S') + '  ' + value)
@@ -620,11 +847,12 @@ class SpiderWindow(QMainWindow):
         if self.context.text().strip():
             query += ' | ' + self.context.text().strip()
         try:
-            plan = parse_query(query)
+            plan = parse_query(query, self.chosen_subject())
         except ValueError as error:
             self.status.setText(str(error))
             return
         self.current_query = query
+        self.search_subject = self.chosen_subject()
         self.quality = None
         self.quality_started = False
         self.quality_view.clear()
@@ -635,17 +863,24 @@ class SpiderWindow(QMainWindow):
         self.findings = {}
         self.errors = []
         self.tree.clear()
+        self.tree.empty_text = 'Ищу по открытым источникам…'
+        self.filter.clear()
+        self.warning.hide()
+        self.progress.show()
         self.log.clear()
         self.started = time.monotonic()
         self.busy = True
         self.network_finished = False
         self.browser_finished = False
         self.search_button.setEnabled(False)
+        self.options_button.setChecked(False)
         self.query.setEnabled(False)
+        self.subject.setEnabled(False)
         self.context.setEnabled(False)
         self.llm_provider.setEnabled(False)
         self.llm_model.setEnabled(False)
         self.limit.setEnabled(False)
+        self.spiders.setEnabled(False)
         self.tree.setSortingEnabled(False)
         self.badge.setText('●  ПАУК ИЩЕТ')
         self.found_label.setText('00')
@@ -654,15 +889,20 @@ class SpiderWindow(QMainWindow):
         self.progress.setValue(0)
         self.log_line('Запрос: ' + query)
         self.elapsed.start()
-        self.show_mini_browser()
-        self.thread = SearchThread(query, self.limit.value(), self)
+        self.dock.show()
+        self.thread = SearchThread(query, self.limit.value(), self.search_subject, self)
         self.thread.progress.connect(self.source_progress)
         self.thread.findings.connect(self.add_findings)
         self.thread.result.connect(self.network_done)
         self.thread.failed.connect(self.network_error)
         self.thread.finished.connect(self.maybe_finish)
         self.thread.start()
-        self.browser.start(plan.target + (' ' + plan.context if plan.context else ''), self.limit.value())
+        variants = search_variants(plan, detect_query_type(plan.target), self.spiders.value())
+        self.resizeDocks([self.dock], [700 if len(variants) > 1 else 465], Qt.Orientation.Horizontal)
+        self.log_line(f'Понял запрос как: {"человек" if plan.subject == "person" else "тема"}. Пауков: {len(variants)}.')
+        for label, text in variants:
+            self.log_line(f'  паук «{label}»: {text}')
+        self.browser.start(variants, self.limit.value())
 
     def add_findings(self, findings):
         for finding in findings:
@@ -676,15 +916,11 @@ class SpiderWindow(QMainWindow):
                 continue
             finding.url = url
             self.findings[key] = finding
-            item = QTreeWidgetItem([finding.source, finding.title, url])
-            item.setData(0, Qt.ItemDataRole.UserRole, url)
-            item.setToolTip(1, finding.summary or finding.title)
-            item.setToolTip(2, url)
-            item.setForeground(2, QColor('#65d6e8'))
+            item = make_item(finding.source, finding.title, url, finding.summary)
+            item.setToolTip(TITLE, url)
             self.tree.addTopLevelItem(item)
-        count = len(self.findings)
-        self.found_label.setText(f'{count:02}')
-        self.tabs.setTabText(0, f'Результаты · {count}')
+        self.found_label.setText(f'{len(self.findings):02}')
+        self.apply_filter()
 
     def source_progress(self, message, done, total):
         self.sources_label.setText(f'{done} / {total}')
@@ -713,7 +949,7 @@ class SpiderWindow(QMainWindow):
         self.browser_finished = True
         self.maybe_finish()
         if self.busy:
-            self.browser.view.spider.set_active(True)
+            self.browser.set_spiders_active(True)
             self.status.setText('Браузер проверен. Ожидаю ответы остальных источников…')
 
     def maybe_finish(self):
@@ -723,7 +959,8 @@ class SpiderWindow(QMainWindow):
             self.quality_started = True
             self.status.setText('Проверяю совпадения, очищаю страницы и составляю сводку…')
             self.quality_thread = QualityThread(self.current_query, list(self.findings.values()),
-                getattr(self, 'search_provider', ''), getattr(self, 'search_model', ''), self)
+                getattr(self, 'search_provider', ''), getattr(self, 'search_model', ''), self,
+                getattr(self, 'search_subject', ''))
             self.quality_thread.result.connect(self.quality_done)
             self.quality_thread.finished.connect(self.maybe_finish)
             self.quality_thread.start()
@@ -731,17 +968,21 @@ class SpiderWindow(QMainWindow):
         if self.quality is None or (self.quality_thread and self.quality_thread.isRunning()):
             return
         self.busy = False
-        self.browser.view.spider.set_active(False)
+        self.browser.set_spiders_active(False)
         self.elapsed.stop()
         self.tick()
         self.query.setEnabled(True)
+        self.subject.setEnabled(True)
         self.context.setEnabled(True)
         self.llm_provider.setEnabled(True)
-        self.llm_model.setEnabled(True)
+        self.llm_model.setEnabled(self.llm_provider.currentIndex() > 0)
         self.limit.setEnabled(True)
+        self.spiders.setEnabled(True)
         self.search_button.setEnabled(True)
         self.tree.setSortingEnabled(False)
         self.badge.setText('●  ПОИСК ЗАВЕРШЁН')
+        self.progress.hide()
+        self.show_source_warnings()
         for error in self.errors:
             self.log_line('Недоступен источник: ' + error)
         try:
@@ -764,18 +1005,18 @@ class SpiderWindow(QMainWindow):
         self.quality_view.setHtml(html_report(quality))
         self.tree.setSortingEnabled(False)
         self.tree.clear()
+        self.tree.empty_text = 'Ничего не найдено. Попробуйте другие слова или уточните контекст в «Параметрах».'
         for row in quality['results']:
             if row['filtered']:
                 continue
-            item = QTreeWidgetItem([', '.join(row['sources']), f"[{row['evidence_score']}/100] {row['title']}", row['url']])
-            item.setData(0, Qt.ItemDataRole.UserRole, row['url'])
-            item.setToolTip(1, row['excerpt'] + '\n' + '\n'.join(row['warnings']))
-            item.setForeground(2, QColor('#65d6e8'))
+            item = make_item(', '.join(row['sources']), row['title'], row['url'],
+                             row['excerpt'], f"балл {row['evidence_score']}")
+            item.setToolTip(TITLE, '\n'.join([row['url'], row['excerpt'][:600], *row['warnings']]))
             self.tree.addTopLevelItem(item)
         for row in quality['shortcuts']:
-            item = QTreeWidgetItem(['Search shortcut', row['title'], row['url']])
-            item.setData(0, Qt.ItemDataRole.UserRole, row['url'])
-            self.tree.addTopLevelItem(item)
+            self.tree.addTopLevelItem(make_item('Ярлык поиска', row['title'], row['url'],
+                                                'Откроет поиск на сайте источника', 'ярлык'))
+        self.apply_filter()
         self.log_line(f'Качество: {len(quality["results"])} страниц, объединено повторов: {quality["duplicates_merged"]}.')
         if quality.get('llm_error'):
             self.log_line('LLM-анализ недоступен: ' + quality['llm_error'] + '; локальная сводка готова.')
@@ -786,8 +1027,7 @@ class SpiderWindow(QMainWindow):
 
     def preview_item(self, item, column):
         del column
-        if not self.busy:
-            self.browser.preview(item.data(0, Qt.ItemDataRole.UserRole))
+        self.open_preview(item.data(0, URL_ROLE))
 
     def open_reports(self):
         try:
@@ -796,18 +1036,12 @@ class SpiderWindow(QMainWindow):
         except OSError as error:
             self.status.setText('Не удалось открыть папку: ' + str(error))
 
-    def show_mini_browser(self):
-        self.dock.setFloating(True)
-        self.dock.resize(560, 460)
-        position = self.frameGeometry().topRight()
-        self.dock.move(max(0, position.x() - 570), max(0, position.y() + 125))
-        self.dock.show()
-
     def toggle_browser(self):
-        if self.dock.isFloating():
-            self.dock.setFloating(False)
+        # Hiding during a search would starve the spider of page geometry.
+        if self.dock.isVisible() and not self.busy:
+            self.dock.hide()
         else:
-            self.show_mini_browser()
+            self.dock.show()
 
     def select_output(self):
         folder = QFileDialog.getExistingDirectory(self, 'Папка для JSON и Markdown отчётов', str(self.output.resolve()))
@@ -829,7 +1063,7 @@ class SpiderWindow(QMainWindow):
             'Без LLM ключи не нужны. Ollama/OpenRouter: один запрос, до 12 выдержек.\n'
             'OpenRouter получает запрос и выдержки; ключ — OST_OPENROUTER_KEY.\n'
             'Снимите «Сохранять отчёты», чтобы не записывать запрос и результаты.\n\n'
-            'Двойной щелчок по результату — просмотр в приватном браузере.\n'
+            'Двойной щелчок или Enter — просмотр в приватном браузере.\n'
             'Двойной щелчок по заголовку браузера — отдельное маленькое окно.\n\n'
             'Паук собирает ссылки и сведения с двух найденных страниц.\n'
             'CAPTCHA и недоступные сайты отмечаются в журнале.\n'
@@ -840,7 +1074,7 @@ class SpiderWindow(QMainWindow):
             self.status.setText('Поиск ещё выполняется. После завершения окно можно закрыть.')
             event.ignore()
             return
-        self.browser.view.stop()
+        self.browser.stop()
         super().closeEvent(event)
 
 

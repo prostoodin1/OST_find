@@ -1,4 +1,4 @@
-"""DOM-anchored wireframe crawler. Every collection event contains real page data."""
+"""DOM-anchored spider. Every collection event contains real page data."""
 from __future__ import annotations
 
 import math
@@ -9,7 +9,24 @@ from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import QWidget
 
-PALETTE = ('#64ecff', '#ff4eac', '#9882ff', '#ffd884')
+# Rest position of each foot and its hip, in body coordinates (-y is forward).
+FEET = [(-44, -56), (-66, -22), (-66, 20), (-46, 56), (44, -56), (66, -22), (66, 20), (46, 56)]
+HIPS = [(-7, -14), (-9, -9), (-9, -3), (-7, 2), (7, -14), (9, -9), (9, -3), (7, 2)]
+GAIT = ({0, 2, 5, 7}, {1, 3, 4, 6})  # alternating groups: one stands while the other steps
+UPPER, LOWER, STEP_TIME = 34.0, 46.0, .15
+CONTACT = .62
+WHITE, BLACK = QColor('#ffffff'), QColor('#000000')
+
+
+def knee(hip, foot, side):
+    """Two-segment joint position, bent away from the body."""
+    dx, dy = foot.x() - hip.x(), foot.y() - hip.y()
+    reach = math.hypot(dx, dy) or 1.0
+    span = min(max(reach, LOWER - UPPER + 1), UPPER + LOWER - 1)
+    along = (UPPER ** 2 - LOWER ** 2 + span ** 2) / (2 * span)
+    height = math.sqrt(max(0.0, UPPER ** 2 - along ** 2))
+    ux, uy = dx / reach, dy / reach
+    return QPointF(hip.x() + ux * along + uy * height * side, hip.y() + uy * along - ux * height * side)
 
 
 @dataclass
@@ -69,12 +86,14 @@ class SpiderOverlay(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.active = False
+        self.size_factor = 1.0  # mini spiders are drawn smaller
         self.targets = []
         self.seen = set()
         self.current = None
         self.body = None
         self.angle = 0.0
         self.feet = []
+        self.steps = {}
         self.packets = []
         self.count = 0
         self.contact = 0.0
@@ -89,6 +108,7 @@ class SpiderOverlay(QWidget):
         self.current = None
         self.body = None
         self.feet = []
+        self.steps = {}
         self.packets = []
         self.contact = 0.0
 
@@ -147,7 +167,7 @@ class SpiderOverlay(QWidget):
             self.angle += delta * min(1, dt * 5)
         if self.current and distance < 14:
             self.contact += dt
-            if self.contact >= .62:
+            if self.contact >= CONTACT:
                 target = self.current
                 self.seen.add(target.key)
                 self.count += 1
@@ -164,26 +184,35 @@ class SpiderOverlay(QWidget):
         return QPointF(self.body[0] + x * c - y * s, self.body[1] + x * s + y * c)
 
     def update_feet(self, dt):
-        for index in range(8):
-            side = -1 if index < 4 else 1
-            leg = index % 4
-            nominal = self.local(side * (65 + 12 * math.sin(leg + .6)), (leg - 1.5) * 38)
-            if len(self.feet) <= index:
-                self.feet.append(QPointF(nominal))
-            phase = (self.clock * 1.4 + (index % 2) * .5) % 1
-            target = nominal
-            anchors = [node.center for node in self.targets]
-            if anchors:
-                anchor = min(anchors, key=lambda point: math.hypot(point[0] - nominal.x(), point[1] - nominal.y()))
-                if math.hypot(anchor[0] - nominal.x(), anchor[1] - nominal.y()) < 65:
-                    target = QPointF(*anchor)
-            if index == 0 and self.current:
-                target = QPointF(*self.current.center)
-                step = min(1, dt * 9)
-            else:
-                too_far = math.hypot(self.feet[index].x() - nominal.x(), self.feet[index].y() - nominal.y()) > 95
-                step = min(1, dt * 13) if phase < .35 or too_far else 0
-            self.feet[index] += (target - self.feet[index]) * step
+        while len(self.feet) < 8:
+            self.feet.append(self.local(*FEET[len(self.feet)]))
+        for index, (x, y) in enumerate(FEET):
+            home = self.local(x, y)
+            if index in (0, 4) and self.current and self.contact > 0:
+                # Both front legs reach for the element being collected.
+                self.steps.pop(index, None)
+                rect = self.current.rect
+                grab = QPointF(rect[0] + rect[2] * (.3 if index == 0 else .7), rect[1] + rect[3])
+                if math.hypot(grab.x() - home.x(), grab.y() - home.y()) > 60:
+                    grab = QPointF(*self.current.center)
+                self.feet[index] += (grab - self.feet[index]) * min(1, dt * 12)
+                continue
+            if index in self.steps:
+                start, progress = self.steps[index]
+                progress += dt / STEP_TIME
+                if progress >= 1:
+                    self.feet[index] = home
+                    del self.steps[index]
+                else:
+                    ease = progress * progress * (3 - 2 * progress)
+                    self.feet[index] = start + (home - start) * ease
+                    self.steps[index] = (start, progress)
+                continue
+            drift = math.hypot(self.feet[index].x() - home.x(), self.feet[index].y() - home.y())
+            group = GAIT[0] if index in GAIT[0] else GAIT[1]
+            other_stepping = any(leg not in group for leg in self.steps)
+            if drift > 44 or (drift > 18 and not other_stepping):
+                self.steps[index] = (QPointF(self.feet[index]), 0.0)
 
     def animate(self):
         now = time.monotonic()
@@ -193,68 +222,138 @@ class SpiderOverlay(QWidget):
         self.update()
 
     @staticmethod
-    def line(painter, start, end, color, thickness=1):
-        painter.setPen(QPen(QColor(color), thickness))
-        painter.drawLine(start, end)
+    def stroke(painter, points, width):
+        """White line with a black rim, readable on light and dark pages alike."""
+        for color, extra in ((BLACK, 3.0), (WHITE, 0.0)):
+            painter.setPen(QPen(color, width + extra, Qt.PenStyle.SolidLine,
+                                Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawPolyline(QPolygonF(points))
+
+    @staticmethod
+    def disc(painter, center, rx, ry, fill, edge, width=1.6):
+        painter.setPen(QPen(edge, width))
+        painter.setBrush(fill)
+        painter.drawEllipse(center, rx, ry)
+
+    def brackets(self, painter, rect):
+        """Four corner marks around the element the spider is working on."""
+        rect = rect.adjusted(-4, -3, 4, 3)
+        size = min(12.0, rect.width() / 3, rect.height())
+        for corner, dx, dy in ((rect.topLeft(), 1, 1), (rect.topRight(), -1, 1),
+                               (rect.bottomLeft(), 1, -1), (rect.bottomRight(), -1, -1)):
+            self.stroke(painter, [corner + QPointF(dx * size, 0), corner, corner + QPointF(0, dy * size)], 2)
+
+    def status_text(self):
+        if self.current:
+            verb = 'БЕРУ' if self.contact > 0 else 'ИДУ К'
+            what = 'ссылке' if self.current.kind == 'link' else 'тексту'
+            if self.contact > 0:
+                what = 'ссылку' if self.current.kind == 'link' else 'текст'
+            return f'{verb} {what}: {self.current.text}'
+        if any(target.key not in self.seen for target in self.targets):
+            return 'выбираю следующий элемент'
+        return 'осматриваю страницу'
 
     def paintEvent(self, event):
         if not self.active or self.body is None:
             return
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setFont(QFont('Consolas', 8))
-        # Boxes correspond to current page geometry, not made-up coordinates.
-        for index, target in enumerate(self.targets[:35]):
-            color = QColor(PALETTE[index % len(PALETTE)])
-            color.setAlpha(190 if self.current and target.key == self.current.key else 65)
-            painter.setPen(QPen(color, 1))
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawRect(QRectF(*target.rect))
+        font = QFont('Consolas')
+        font.setPixelSize(12)
+        painter.setFont(font)
+        metrics = painter.fontMetrics()
+
+        # Quiet dots on everything still to visit; a tick on what is already taken.
+        for target in self.targets[:35]:
+            x, y, _, height = target.rect
+            mark = QPointF(x - 6, y + min(height, 18) / 2)
+            if target.key in self.seen:
+                self.stroke(painter, [mark + QPointF(-4, 0), mark + QPointF(-1, 3), mark + QPointF(4, -3)], 1.4)
+            else:
+                self.disc(painter, mark, 2.4, 2.4, WHITE, BLACK, 1.2)
+
+        center = QPointF(*self.body)
         if self.current:
             rect = QRectF(*self.current.rect)
-            tint = QColor(PALETTE[self.count % len(PALETTE)])
-            tint.setAlpha(85 + int(self.contact * 90))
-            painter.fillRect(rect, tint)
-            painter.setPen(QColor('#bbf4ff'))
-            painter.drawText(rect.topLeft() + QPointF(0, -5), 'URL' if self.current.kind == 'link' else 'TEXT')
-        # Eight articulated legs. The leading foot reaches the actual collection target.
+            self.brackets(painter, rect)
+            painter.setPen(QPen(QColor(0, 0, 0, 160), 2.4, Qt.PenStyle.DashLine))
+            painter.drawLine(center, QPointF(*self.current.center))
+            painter.setPen(QPen(WHITE, 1, Qt.PenStyle.DashLine))
+            painter.drawLine(center, QPointF(*self.current.center))
+
+        painter.save()  # everything that is the spider itself scales around its centre
+        painter.translate(center)
+        painter.scale(self.size_factor, self.size_factor)
+        painter.translate(-center)
+        # Silk thread from the top edge.
+        self.stroke(painter, [QPointF(self.width() * .5, 0), self.local(0, 30)], .6)
+
+        # Soft shadow, then legs under the body.
+        self.disc(painter, center + QPointF(5, 9), 24, 24, QColor(0, 0, 0, 60), QColor(0, 0, 0, 0))
         for index, foot in enumerate(self.feet):
             side = -1 if index < 4 else 1
-            leg = index % 4
-            shoulder = self.local(side * 7, -12 + leg * 8)
-            bend = self.local(side * (30 + 4 * leg), -35 + leg * 22 + math.sin(self.clock * 5 + index) * 4)
-            lower = QPointF(foot.x() * .68 + bend.x() * .32, foot.y() * .68 + bend.y() * .32 - 8)
-            self.line(painter, shoulder, bend, '#abbedb', 1.2)
-            self.line(painter, bend, lower, '#ff72a8', 1)
-            self.line(painter, lower, foot, '#8fefff', 1)
-            for node in (shoulder, bend, lower, foot):
-                painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(QColor('#d1faff'))
-                painter.drawEllipse(node, 1.7, 1.7)
-        # Transparent triangulated body rather than a filled icon or sprite.
-        body = [self.local(0, -24), self.local(-8, -10), self.local(8, -10),
-                self.local(-12, 13), self.local(12, 13), self.local(0, 34)]
-        edges = ((0, 1), (0, 2), (1, 2), (1, 3), (2, 4), (3, 4), (3, 5), (4, 5), (1, 4), (2, 3), (0, 5))
-        for index, (a, b) in enumerate(edges):
-            self.line(painter, body[a], body[b], '#7bdcfc' if index % 3 else '#8c72ff', 1.1)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor('#ec75d9'))
-        painter.drawEllipse(body[0], 2.8, 2.8)
-        # Lift real captured fragments towards a small collection counter.
-        destination = QPointF(max(100, self.width() - 85), 24)
-        for index, packet in enumerate(self.packets):
-            progress = min(1, (self.clock - packet['born']) / 1.8)
+            hip = self.local(*HIPS[index])
+            joint = knee(hip, foot, -side if index % 4 > 1 else side)
+            if index in self.steps:  # a lifted leg arches upwards
+                joint += QPointF(0, -9 * math.sin(self.steps[index][1] * math.pi))
+            self.stroke(painter, [hip, joint], 3.4)
+            self.stroke(painter, [joint, foot], 1.8)
+            self.disc(painter, joint, 2.6, 2.6, BLACK, WHITE, 1.2)
+            self.disc(painter, foot, 2.2, 2.2, WHITE, BLACK, 1.2)
+
+        painter.save()
+        painter.translate(center)
+        painter.rotate(math.degrees(self.angle))
+        breathe = 1 + .03 * math.sin(self.clock * 3)
+        self.disc(painter, QPointF(0, 17), 15 * breathe, 19 * breathe, BLACK, WHITE, 2)  # abdomen
+        self.stroke(painter, [QPointF(-6, 12), QPointF(0, 19), QPointF(6, 12)], 1.4)
+        self.stroke(painter, [QPointF(-5, 21), QPointF(0, 27), QPointF(5, 21)], 1.4)
+        self.disc(painter, QPointF(0, -9), 11, 12, BLACK, WHITE, 2)  # head
+        blink = .25 if self.clock % 3.7 < .12 else 1.0
+        for x, y, radius in ((-4.4, -14, 2.8), (4.4, -14, 2.8), (-8, -9, 1.3), (8, -9, 1.3)):
+            self.disc(painter, QPointF(x, y), radius, radius * blink, WHITE, WHITE, .5)
+        self.stroke(painter, [QPointF(-3, -20), QPointF(-4, -25), QPointF(-1.5, -27)], 1.2)  # fangs
+        self.stroke(painter, [QPointF(3, -20), QPointF(4, -25), QPointF(1.5, -27)], 1.2)
+        painter.restore()
+
+        if self.current and self.contact > 0:  # how far the collection has got
+            ring = QRectF(center.x() - 36, center.y() - 36, 72, 72)
+            span = -int(360 * 16 * min(1, self.contact / CONTACT))
+            for color, width in ((BLACK, 6), (WHITE, 3)):
+                painter.setPen(QPen(color, width, Qt.PenStyle.SolidLine, Qt.PenCapStyle.FlatCap))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawArc(ring, 90 * 16, span)
+
+        painter.restore()
+
+        # Collected fragments fly to the counter.
+        destination = QPointF(self.width() - 56, self.height() - 17)
+        for packet in self.packets:
+            progress = min(1, (self.clock - packet['born']) / .9)
+            if progress >= 1:
+                continue
             start = QPointF(*packet['origin'])
-            position = start * (1 - progress) + destination * progress
-            position.setY(position.y() - math.sin(progress * math.pi) * 65)
-            color = QColor(PALETTE[index % len(PALETTE)])
-            color.setAlpha(int(230 * (1 - progress)))
-            text = packet['target'].text[:34]
-            rect = QRectF(position.x(), position.y() - 15, min(240, 12 + len(text) * 6), 20)
-            painter.fillRect(rect, color)
-            painter.setPen(QColor('#0a0e1a'))
-            painter.drawText(rect.adjusted(5, 1, -3, -1), text)
-            self.line(painter, self.local(0, -24), position, '#7784ba', .6)
-        painter.fillRect(QRectF(self.width() - 160, 7, 150, 27), QColor(6, 13, 25, 210))
-        painter.setPen(QColor('#7deaf2'))
-        painter.drawText(QPointF(self.width() - 150, 25), f'CAPTURED / {self.count:03}')
+            position = start + (destination - start) * (progress * progress)
+            text = metrics.elidedText(packet['target'].text, Qt.TextElideMode.ElideRight, 190)
+            chip = QRectF(position.x() - metrics.horizontalAdvance(text) / 2 - 7, position.y() - 10,
+                          metrics.horizontalAdvance(text) + 14, 20)
+            chip.moveLeft(min(max(chip.left(), 4), max(4, self.width() - chip.width() - 4)))
+            painter.setOpacity(1 - .6 * progress)
+            painter.fillRect(chip, WHITE)
+            painter.setPen(BLACK)
+            painter.drawText(chip, Qt.AlignmentFlag.AlignCenter, text)
+            painter.setOpacity(1)
+
+        # One plain-language line saying what is happening.
+        bar = QRectF(0, self.height() - 32, self.width(), 32)
+        painter.fillRect(bar, QColor(0, 0, 0, 235))
+        painter.fillRect(QRectF(0, bar.top(), self.width(), 1), WHITE)
+        counter = f'собрано {self.count}'
+        counter_width = metrics.horizontalAdvance(counter) + 20
+        painter.setPen(WHITE)
+        painter.drawText(bar.adjusted(0, 0, -10, 0), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, counter)
+        room = max(0, int(self.width() - counter_width - 22))
+        painter.drawText(bar.adjusted(10, 0, -counter_width, 0), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                         metrics.elidedText('> ' + self.status_text(), Qt.TextElideMode.ElideRight, room))
